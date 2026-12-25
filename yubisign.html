@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Sign with YubiKey</title>
+<style>
+  :root{color-scheme:light dark;--line:#8886}
+  body{font:16px/1.5 system-ui,sans-serif;max-width:640px;margin:0 auto;padding:24px 16px}
+  h1{font-size:1.4rem}
+  h2{font-size:1.05rem;margin-top:32px}
+  textarea{box-sizing:border-box;width:100%;padding:10px;border:1px solid var(--line);border-radius:8px;font:inherit}
+  .out{font:12px/1.4 ui-monospace,monospace}
+  button{font:inherit;padding:8px 14px;margin:8px 8px 0 0;border:1px solid var(--line);border-radius:8px;cursor:pointer}
+  #status{position:sticky;bottom:0;background:Canvas;margin-top:12px;white-space:pre-wrap;font-weight:600}
+</style>
+</head>
+<body>
+<h1>Sign with YubiKey</h1>
+<p id="nojs">⚠️ Scripts are not running. Open this page in Chrome, Safari, Firefox or Edge, not a file preview.</p>
+<button id="reg">1. Register YubiKey (once)</button>
+<div id="key"></div>
+<div id="status" role="status"></div>
+
+<h2>2. Write and sign</h2>
+<textarea id="text" rows="7" placeholder="Write something..."></textarea>
+<button id="sign">Sign</button>
+
+<h2>Signed message</h2>
+<textarea id="bundle" class="out" rows="10" placeholder="Appears after signing. Or paste one here to verify it."></textarea>
+<button id="copy">Copy</button><button id="verify">Verify</button>
+
+<script>
+document.getElementById('nojs').remove();
+const $ = id => document.getElementById(id);
+const enc = new TextEncoder();
+const b64 = buf => btoa(String.fromCharCode(...new Uint8Array(buf)));
+const unb64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+const sha256 = async d => new Uint8Array(await crypto.subtle.digest('SHA-256', d));
+const same = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
+const say = m => $('status').textContent = m;
+const fingerprint = async pk => [...await sha256(unb64(pk))].slice(0, 8)
+  .map(x => x.toString(16).padStart(2, '0')).join(':');
+
+let key = null;
+try { key = JSON.parse(localStorage.getItem('yubisign')); } catch {}
+
+async function showKey() {
+  $('key').textContent = key ? 'Registered key fingerprint: ' + await fingerprint(key.publicKey) : 'No key registered yet.';
+}
+showKey();
+if (!window.PublicKeyCredential) say('This browser or address cannot use security keys. Open the page at http://localhost or over HTTPS.');
+
+$('reg').onclick = async () => {
+  if (key && !confirm('Replace the registered key?')) return;
+  try {
+    say('Touch your YubiKey...');
+    const cred = await navigator.credentials.create({ publicKey: {
+      rp: { name: 'YubiSign' },
+      user: { id: crypto.getRandomValues(new Uint8Array(16)), name: 'signer', displayName: 'Signer' },
+      challenge: crypto.getRandomValues(new Uint8Array(32)),
+      pubKeyCredParams: [-8, -7, -257].map(alg => ({ type: 'public-key', alg })),
+      authenticatorSelection: { authenticatorAttachment: 'cross-platform', residentKey: 'discouraged', userVerification: 'discouraged' },
+      hints: ['security-key']
+    }});
+    key = { id: b64(cred.rawId), publicKey: b64(cred.response.getPublicKey()), alg: cred.response.getPublicKeyAlgorithm() };
+    try { localStorage.setItem('yubisign', JSON.stringify(key)); } catch {}
+    await showKey();
+    say('Registered.');
+  } catch (e) { say('Registration failed: ' + e.message); }
+};
+
+$('sign').onclick = async () => {
+  if (!key) return say('Register your YubiKey first.');
+  const text = $('text').value.replace(/\r\n/g, '\n');
+  if (!text) return say('Write something first.');
+  try {
+    say('Touch your YubiKey...');
+    const a = await navigator.credentials.get({ publicKey: {
+      challenge: await sha256(enc.encode(text)),
+      allowCredentials: [{ type: 'public-key', id: unb64(key.id) }],
+      userVerification: 'discouraged',
+      hints: ['security-key']
+    }});
+    $('bundle').value = JSON.stringify({
+      text, signedAt: new Date().toISOString(), rpId: location.hostname,
+      alg: key.alg, publicKey: key.publicKey,
+      authenticatorData: b64(a.response.authenticatorData),
+      clientDataJSON: b64(a.response.clientDataJSON),
+      signature: b64(a.response.signature)
+    }, null, 2);
+    say('Signed.');
+  } catch (e) { say('Signing failed: ' + e.message); }
+};
+
+// ECDSA signatures arrive DER-encoded; WebCrypto wants raw r||s.
+function derToRaw(d) {
+  let i = d[1] & 0x80 ? 2 + (d[1] & 0x7f) : 2;
+  const out = new Uint8Array(64);
+  for (const end of [32, 64]) {
+    const len = d[i + 1];
+    let n = d.slice(i + 2, i + 2 + len);
+    while (n.length > 32) n = n.slice(1);
+    out.set(n, end - n.length);
+    i += 2 + len;
+  }
+  return out;
+}
+
+async function verify(b) {
+  const algs = {
+    '-7':   [{ name: 'ECDSA', namedCurve: 'P-256' }, { name: 'ECDSA', hash: 'SHA-256' }],
+    '-8':   [{ name: 'Ed25519' }, { name: 'Ed25519' }],
+    '-257': [{ name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, { name: 'RSASSA-PKCS1-v1_5' }]
+  };
+  if (!algs[b.alg]) throw new Error('unknown algorithm');
+  const [imp, ver] = algs[b.alg];
+  const clientData = unb64(b.clientDataJSON), auth = unb64(b.authenticatorData);
+  const c = JSON.parse(new TextDecoder().decode(clientData));
+  const hash = await sha256(enc.encode(b.text));
+  const challenge = b64(hash).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  if (c.type !== 'webauthn.get') throw new Error('not a signing response');
+  if (c.challenge !== challenge) throw new Error('the text was changed');
+  if (!same(auth.slice(0, 32), await sha256(enc.encode(b.rpId)))) throw new Error('site ID does not match');
+  if (!(auth[32] & 1)) throw new Error('the key was not touched');
+  const pub = await crypto.subtle.importKey('spki', unb64(b.publicKey), imp, false, ['verify']);
+  let sig = unb64(b.signature);
+  if (b.alg === -7) sig = derToRaw(sig);
+  const data = new Uint8Array([...auth, ...await sha256(clientData)]);
+  if (!await crypto.subtle.verify(ver, pub, sig, data)) throw new Error('bad signature');
+}
+
+$('verify').onclick = async () => {
+  try {
+    const b = JSON.parse($('bundle').value);
+    await verify(b);
+    const mine = key && key.publicKey === b.publicKey;
+    say('✅ Valid signature\nKey ' + await fingerprint(b.publicKey) +
+      (mine ? ' (your registered key)' : ' (NOT the key registered here, so check the fingerprint)') +
+      '\nText:\n' + b.text);
+  } catch (e) { say('❌ Invalid: ' + e.message); }
+};
+
+$('copy').onclick = () => navigator.clipboard.writeText($('bundle').value)
+  .then(() => say('Copied.'), () => say('Copy failed. Select the text and copy it.'));
+</script>
+</body>
+</html>
